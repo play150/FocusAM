@@ -73,4 +73,4 @@ pixi run python focusam.py
 
 ## License
 
-MIT
+GNU General Public License v3.0 — see [LICENSE](https://www.google.com/search?q=LICENSE) for details.
