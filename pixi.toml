@@ -11,3 +11,6 @@ version = "0.1.0"
 python = ">=3.15.3,<3.16"
 python-sounddevice = ">=0.5.6,<0.6"
 numpy = ">=2.5.5,<3"
+
+[pypi-dependencies]
+pycaw = ">=20260927, <20260928"

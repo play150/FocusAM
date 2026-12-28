@@ -1,10 +1,10 @@
-# BrainTunes AM
+# FocusAM
 
-A lightweight Windows/cross-platform desktop audio processor that applies real-time **rapid amplitude modulation (AM)** to any music or audio playing on your PC—turning any playlist into Brain.fm / Braintunes-style focus audio.
+A lightweight desktop audio processor that applies real-time **rapid amplitude modulation (AM)** to any music or audio playing on your PC—turning any instrumental playlist into focus, relaxation, meditation, or sleep audio.
 
 ## How It Works
 
-Instead of binaural beats (which rely on separate ear frequencies and produce weaker cortical entrainment), BrainTunes AM applies smooth rhythmic volume modulation directly to both stereo channels, inspired by [Woods et al. (2024), Communications Biology](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1038%2Fs42003-024-07026-3):
+Instead of binaural beats (which rely on separate ear frequencies and produce weaker cortical entrainment), FocusAM applies smooth rhythmic volume modulation directly to both stereo channels, based on [Woods et al. (2024), Communications Biology](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1038%2Fs42003-024-07026-3):
 
 - **Focus (Beta · 16 Hz):** 12–30 Hz for deep work and sustained attention
 - **Relax (Alpha · 10 Hz):** 8–12 Hz for calm, wakeful focus
@@ -13,11 +13,13 @@ Instead of binaural beats (which rely on separate ear frequencies and produce we
 
 ### Features
 
+- **Simple & Advanced UI modes:** Launches in a compact **Simple** view (Audio Input/Output, Entrainment Mode, and Intensity presets) and expands with one click to **Advanced** mode for fine-grained control over Hz, Depth, Wet/Dry Mix, Output Volume, Brown Noise Bed, Band-selective filtering, Soft pulse waveform, Windows audio toggles, and live signal meters.
+- **Automatic Windows audio switching & volume sync (`pycaw`):** On Windows, clicking **Start Processing** automatically switches the Windows default playback device to `CABLE Input` (copying your current speaker volume and mute state to prevent sudden jumps), mirrors your keyboard volume/mute keys and taskbar slider into FocusAM in real time, and restores your original speakers automatically when you stop or close the app.
 - **Real-time vectorized DSP:** Pure-NumPy chunked 1-pole crossover filters (`FastOnePoleLP`) keep callback latency well under 1 ms per block with zero `scipy` dependency.
 - **Band-selective modulation:** Focuses AM on the 140 Hz–3.8 kHz presence band so sub-bass stays grounded and hi-hats stay crisp.
-- **Smooth controls & soft limiting:** Click-free parameter ramping, wet/dry A/B bypass crossfade, and a `tanh` soft-limiter above `0.90` to prevent harsh clipping on loud mastered tracks.
-- **Optional brown noise bed:** Gently masks silence or transitions between songs.
-- **Windows WASAPI support:** Filters out duplicate MME/DirectSound entries and includes a one-click **Refresh Devices** button for hot-plugging headphones.
+- **Flexible intensity, mix & volume:** Gentle (10%), Balanced (25%), Deep (45%), and Intense (75%) presets, continuous Depth slider (up to 90%), **Soft pulse** waveform option, continuous **Wet / Dry Mix** slider, in-app **Output Volume** slider (0–125%), and click-free A/B **Bypass**.
+- **Soft limiting & brown noise bed:** Smooth `tanh` soft-limiter above `0.90` prevents harsh clipping on loud tracks, and an optional modulated brown noise bed masks gaps between songs.
+- **Smart Windows WASAPI detection:** Filters out duplicate MME/DirectSound entries, automatically detects `CABLE Output` as input and your active Windows default speakers/headphones as output, supports hot-plugging via **Refresh Devices**, and includes hover tooltips on all controls.
 
 ## Windows Setup
 
@@ -33,31 +35,41 @@ Instead of binaural beats (which rely on separate ear frequencies and produce we
 ```powershell
 pixi init
 pixi add python numpy
-pixi add --pypi sounddevice
+pixi add --pypi sounddevice pycaw
 ```
 
 **Or using `pip`:**
 
 ```powershell
-pip install sounddevice numpy
+pip install sounddevice numpy pycaw
 ```
 
-### 3. Route Audio & Run
+> `pycaw` is optional (Windows only). Without it, FocusAM still runs normally, but you'll need to route audio to `CABLE Input` manually in Windows Sound settings.
 
-1. Set your Windows output device (or just Spotify / your browser in **Settings → System → Sound → Volume mixer**) to **`CABLE Input (VB-Audio Virtual Cable)`**.
-2. Launch the app:
+### 3. Run FocusAM
 
-   ```powershell
-   pixi run python braintunes_am.py
-   # or: python braintunes_am.py
-   ```
+```powershell
+pixi run python focusam.py
+# or: python focusam.py
+```
 
-3. Select **`CABLE Output`** as **Input** and your real headphones/speakers as **Output**, then click **Start Processing**.
+1. **System-wide automatic mode (default with `pycaw`):**
+   - Keep your real speakers/headphones as your normal Windows default playback device.
+   - Launch FocusAM—it automatically selects **`CABLE Output (VB-Audio Virtual Cable)`** as **Audio Input** and your active Windows default speakers/headphones as **Audio Output**.
+   - Click **Start Processing**. FocusAM switches Windows output to `CABLE Input`, keeps your keyboard volume keys and taskbar slider working, and switches back to your original speakers when you click **Stop** or close the window.
+2. **Per-app routing (optional, if you only want one app modulated):**
+   - Switch to **Advanced** mode and uncheck **Auto-switch Windows output to CABLE Input**.
+   - Start playing music in your chosen app (Spotify, browser, etc.), right-click the taskbar speaker icon → **Open volume mixer** → expand that app under **Apps** → change its **Output device** to **`CABLE Input (VB-Audio Virtual Cable)`** *(speaker icon; ignore `CABLE In 16ch`)*.
 
 ## Notes
 
 - Instrumental, steady-tempo music works best. Tracks with prominent vocals or abrupt dynamic drops will still pull attention more than purpose-built ambient soundscapes.
-- When you finish a session, close the app and switch your Windows default output back to your headphones/speakers if you routed system-wide audio.
+- If you see both `CABLE Input` and `CABLE In 16ch` in Windows sound settings, always use **`CABLE Input`** (standard stereo); `CABLE In 16ch` is VB-Cable's 16-channel multichannel endpoint and can safely be disabled in Windows Sound settings.
+
+## Acknowledgments
+
+- **[Braintunes](https://braintunes.app/)** — Thank you to Braintunes for inspiring this project and clearly educating on how amplitude modulation (AM) drives stronger neural entrainment than binaural beats.
+- **Woods, K. J. P. et al. (2024)** — *"Rapid modulation in music supports attention in listeners with attentional difficulties,"* *Communications Biology*, 7, 1376 ([doi:10.1038/s42003-024-07026-3](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.1038%2Fs42003-024-07026-3)).
 
 ## License
 
