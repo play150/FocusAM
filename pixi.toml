@@ -1,0 +1,13 @@
+[workspace]
+authors = ["hkjawn <38674100+play150@users.noreply.github.com>"]
+channels = ["conda-forge"]
+name = "System Wide Brain FM"
+platforms = ["win-64"]
+version = "0.1.0"
+
+[tasks]
+
+[dependencies]
+python = ">=3.15.3,<3.16"
+python-sounddevice = ">=0.5.6,<0.6"
+numpy = ">=2.5.5,<3"

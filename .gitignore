@@ -1,0 +1,10 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.spec
