@@ -3,6 +3,7 @@
 A lightweight desktop audio processor that applies real-time **rapid amplitude modulation (AM)** to any music or audio playing on your PC, turning any instrumental playlist into focus, relaxation, meditation, or sleep audio.
 
 Watch the 1 minute demo here:
+<p></p>
 <a href="https://www.youtube.com/watch?v=MdUbPxP6Nj8">
 <img src="https://img.youtube.com/vi/MdUbPxP6Nj8/maxresdefault.jpg" alt="Watch the FocusAM Demo" width="640" />
 </a>
