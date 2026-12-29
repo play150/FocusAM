@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import json
 import math
 import os
+from pathlib import Path
 import queue
 import sys
 import time
@@ -195,7 +197,18 @@ class WindowsAudioController:
         self._ensure_com()
         try:
             dev = AudioUtilities.GetSpeakers()
-            return str(getattr(dev, "FriendlyName", "") or "") if dev is not None else ""
+            if dev is None:
+                return ""
+            name = str(getattr(dev, "FriendlyName", "") or "")
+            if name:
+                return name
+            # Older pycaw versions return raw IMMDevice without FriendlyName attribute
+            dev_id = self._get_device_id(dev)
+            if dev_id:
+                for d in AudioUtilities.GetAllDevices():
+                    if self._get_device_id(d) == dev_id:
+                        return str(getattr(d, "FriendlyName", "") or "")
+            return ""
         except Exception:
             return ""
 
@@ -684,15 +697,50 @@ def list_audio_devices() -> tuple[list[tuple[int, str]], list[tuple[int, str]], 
     return inputs, outputs, api_name, api_default_out
 
 
+def _get_config_path() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return base / "FocusAM" / "config.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "FocusAM" / "config.json"
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "focusam" / "config.json"
+
+
+CONFIG_PATH = _get_config_path()
+
+
+def _load_config() -> dict:
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_config(updates: dict) -> None:
+    try:
+        cfg = _load_config()
+        cfg.update(updates)
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def guess_default_devices(
     inputs: list[tuple[int, str]],
     outputs: list[tuple[int, str]],
     api_default_out_id: int | None = None,
     win_default_name: str = "",
+    saved_output_name: str = "",
 ) -> tuple[int, int]:
     """
     Prefer VB-Cable Output for Input and the user's true Windows default speaker
-    for Output (matching both WASAPI default_output_device and Windows FriendlyName).
+    (or last-selected speaker from user app config) for Output.
     """
     in_idx = 0
     for i, (_, name) in enumerate(inputs):
@@ -705,24 +753,33 @@ def guess_default_devices(
         low = name.lower()
         return "cable input" in low or "cable in " in low or "vb-audio" in low
 
+    def _match_output_name(target: str) -> int | None:
+        if not target or _is_virtual_cable(target):
+            return None
+        t_low = target.lower().strip()
+        for i, (_, name) in enumerate(outputs):
+            n_low = name.lower().strip()
+            if n_low == t_low or t_low in n_low or n_low in t_low:
+                return i
+        return None
+
     out_idx = None
 
-    # 1. Exact match against Windows Core Audio default speaker name (most reliable)
-    if win_default_name and not _is_virtual_cable(win_default_name):
-        target_low = win_default_name.lower()
-        for i, (_, name) in enumerate(outputs):
-            if name.lower() == target_low or target_low in name.lower():
-                out_idx = i
-                break
+    # 1. Active Windows Core Audio default speaker (if not currently on CABLE Input)
+    out_idx = _match_output_name(win_default_name)
 
-    # 2. Match against the active Host API's default_output_device index (WASAPI)
+    # 2. Active WASAPI Host API default_output_device index (if not on CABLE Input)
     if out_idx is None and api_default_out_id is not None:
         for i, (dev_id, name) in enumerate(outputs):
             if dev_id == api_default_out_id and not _is_virtual_cable(name):
                 out_idx = i
                 break
 
-    # 3. Fallback: first non-virtual-cable output device
+    # 3. Last-selected real speaker remembered in user app config
+    if out_idx is None:
+        out_idx = _match_output_name(saved_output_name)
+
+    # 4. Final fallback: first non-virtual-cable output device
     if out_idx is None:
         out_idx = 0
         for i, (_, name) in enumerate(outputs):
@@ -1108,7 +1165,7 @@ class FocusAMGUI(tk.Tk):
 
         self.subtitle_lbl = tk.Label(
             self.header_frame,
-            text=f"Real-time amplitude modulation for desktop audio · Driver: {self.api_name}",
+            text="Real-time amplitude modulation for desktop audio",
             bg=self.BG,
             fg=self.MUTED,
             font=("Segoe UI", 9),
@@ -1551,17 +1608,22 @@ class FocusAMGUI(tk.Tk):
         self.in_combo["values"] = [n for _, n in self.inputs]
         self.out_combo["values"] = [n for _, n in self.outputs]
         if self.inputs and self.outputs:
+            cfg = _load_config()
             win_default_name = self.win_audio.get_default_output_name()
             in_i, out_i = guess_default_devices(
                 self.inputs,
                 self.outputs,
                 api_default_out_id=self.api_default_out,
                 win_default_name=win_default_name,
+                saved_output_name=str(cfg.get("last_output_device", "")),
             )
             self.in_combo.current(in_i)
             self.out_combo.current(out_i)
 
     def _on_device_changed(self, _event=None):
+        out_name = self.out_combo.get()
+        if out_name and "cable" not in out_name.lower() and "vb-audio" not in out_name.lower():
+            _save_config({"last_output_device": out_name})
         if self.engine.running:
             self._start_stream()
 
@@ -1575,9 +1637,6 @@ class FocusAMGUI(tk.Tk):
         except Exception:
             pass
         self.inputs, self.outputs, self.api_name, self.api_default_out = list_audio_devices()
-        self.subtitle_lbl.config(
-            text=f"Real-time amplitude modulation for desktop audio · Driver: {self.api_name}"
-        )
         self._populate_device_combos()
 
     def _select_mode(self, mode_name: str):
@@ -1665,6 +1724,10 @@ class FocusAMGUI(tk.Tk):
         if in_id == out_id:
             messagebox.showwarning("Same Device", "Please choose different input and output devices to avoid feedback.")
             return
+
+        out_name = self.out_combo.get()
+        if out_name and "cable" not in out_name.lower() and "vb-audio" not in out_name.lower():
+            _save_config({"last_output_device": out_name})
 
         try:
             self.engine.start(in_id, out_id)
