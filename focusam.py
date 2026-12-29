@@ -25,10 +25,24 @@ from __future__ import annotations
 import atexit
 import ctypes
 import math
+import os
 import queue
 import sys
+import time
 import tkinter as tk
+import warnings
 from tkinter import messagebox, ttk
+
+# Prevent OpenBLAS / MKL / OpenMP from spawning spin-waiting worker threads
+# for tiny real-time audio blocks (the #1 cause of high CPU usage in NumPy DSP).
+for _env_var in (
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ.setdefault(_env_var, "1")
 
 try:
     import numpy as np
@@ -50,6 +64,7 @@ if sys.platform == "win32":
         from ctypes import HRESULT, POINTER, c_uint, c_void_p, c_wchar_p, cast
         import comtypes
         from comtypes import CLSCTX_ALL, COMMETHOD, GUID, IUnknown
+        warnings.filterwarnings("ignore", category=UserWarning, module=r"pycaw.*")
         from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
         CLSID_PolicyConfigClient = GUID("{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}")
@@ -110,7 +125,41 @@ class WindowsAudioController:
         self._com_initialized = False
         self._saved_default_id: str | None = None
         self._saved_default_name: str = ""
+        self._cached_vol = None
+        self._cached_is_cable: bool = False
+        self._cache_ts: float = 0.0
+        self._target_name: str = ""
+        self._target_vol = None
+        self._last_synced_scalar: float | None = None
+        self._last_synced_mute: bool | None = None
         atexit.register(self.restore_default_output)
+
+    def invalidate_volume_cache(self) -> None:
+        self._cached_vol = None
+        self._target_vol = None
+        self._last_synced_scalar = None
+        self._last_synced_mute = None
+        self._cache_ts = 0.0
+
+    def _find_output_volume_by_name(self, target_name: str):
+        """Find active IAudioEndpointVolume for the chosen physical output device."""
+        if not self.available or not target_name:
+            return None
+        target_low = target_name.lower()
+        try:
+            for dev in AudioUtilities.GetAllDevices():
+                name = str(getattr(dev, "FriendlyName", "") or "")
+                low = name.lower()
+                state = getattr(dev, "state", None)
+                if state is not None and getattr(state, "value", state) != 1:
+                    continue
+                if any(k in low for k in ("cable input", "cable in ", "vb-audio")):
+                    continue
+                if low == target_low or target_low in low or low in target_low:
+                    return self._get_endpoint_volume(dev)
+        except Exception:
+            return None
+        return None
 
     def _ensure_com(self) -> None:
         if self.available and not self._com_initialized:
@@ -162,6 +211,7 @@ class WindowsAudioController:
             )
             for role in (0, 1, 2):
                 policy.SetDefaultEndpoint(device_id, role)
+            self.invalidate_volume_cache()
             return True
         except Exception:
             return False
@@ -237,115 +287,127 @@ class WindowsAudioController:
         self._saved_default_id = None
         return self._set_default_endpoint(target_id)
 
-    def read_volume(self) -> tuple[float, int, bool, bool]:
+    def read_volume(self, target_output_name: str = "") -> tuple[float, int, bool, bool]:
         """
-        Return (gain, percent, is_muted, is_cable_default).
-        gain is perceptually tapered (scalar**2) in [0.0, 1.0].
-        If Windows default is NOT VB-Cable, returns (1.0, 100, False, False)
-        so we never double-attenuate when using per-app routing.
+        Mirror CABLE Input's Windows volume & mute state directly onto the real
+        hardware output device (giving true 0%-100% hardware range with zero
+        double-attenuation). Falls back to software gain only if the hardware
+        endpoint cannot be accessed.
+        Return (software_gain, percent, is_muted, is_cable_default).
         """
         if not self.available:
             return 1.0, 100, False, False
 
         self._ensure_com()
+        now = time.monotonic()
         try:
-            dev = AudioUtilities.GetSpeakers()
-            if dev is None:
+            target_changed = bool(target_output_name and target_output_name != self._target_name)
+            # Only re-enumerate COM devices when uncached, output changed, or (if not on cable) every 5s
+            needs_refresh = (
+                self._cached_vol is None
+                or target_changed
+                or (not self._cached_is_cable and (now - self._cache_ts) >= 5.0)
+            )
+            if needs_refresh:
+                dev = AudioUtilities.GetSpeakers()
+                if dev is None:
+                    self._cached_vol = None
+                    self._cached_is_cable = False
+                    self._cache_ts = now
+                    return 1.0, 100, False, False
+
+                name = str(getattr(dev, "FriendlyName", "") or "")
+                is_cable = (not name) or any(
+                    k in name.lower() for k in ("cable", "vb-audio", "voicemeeter")
+                )
+                self._cached_is_cable = is_cable
+                self._cached_vol = self._get_endpoint_volume(dev) if is_cable else None
+                if is_cable and target_output_name:
+                    if target_output_name != self._target_name:
+                        self._last_synced_scalar = None
+                        self._last_synced_mute = None
+                    self._target_name = target_output_name
+                    self._target_vol = self._find_output_volume_by_name(target_output_name)
+                else:
+                    self._target_vol = None
+                self._cache_ts = now
+
+            if not self._cached_is_cable or self._cached_vol is None:
                 return 1.0, 100, False, False
 
-            vol = self._get_endpoint_volume(dev)
-            name = str(getattr(dev, "FriendlyName", "") or "")
-
-            if name and not any(k in name.lower() for k in ("cable", "vb-audio", "voicemeeter")):
-                return 1.0, 100, False, False
-
-            muted = bool(vol.GetMute())
-            scalar = max(0.0, min(1.0, float(vol.GetMasterVolumeLevelScalar())))
+            muted = bool(self._cached_vol.GetMute())
+            scalar = max(0.0, min(1.0, float(self._cached_vol.GetMasterVolumeLevelScalar())))
             pct = int(round(scalar * 100))
+
+            # Preferred path: mirror CABLE Input volume directly onto real speakers
+            if self._target_vol is not None:
+                try:
+                    if (
+                        self._last_synced_scalar is None
+                        or abs(self._last_synced_scalar - scalar) > 1e-3
+                    ):
+                        self._target_vol.SetMasterVolumeLevelScalar(scalar, None)
+                        self._last_synced_scalar = scalar
+                    if self._last_synced_mute != muted:
+                        self._target_vol.SetMute(int(muted), None)
+                        self._last_synced_mute = muted
+                    # Hardware handles full 0%-100% volume; keep DSP at unity gain
+                    return 1.0, pct, muted, True
+                except Exception:
+                    self._target_vol = None
+
+            # Fallback if target hardware endpoint wasn't found: software taper
             gain = 0.0 if (muted or scalar <= 0.001) else (scalar ** 2.0)
             return gain, pct, muted, True
         except Exception:
+            self.invalidate_volume_cache()
             return 1.0, 100, False, False
 
 
 # ---------------------------------------------------------------------------
-# Fast Pure-NumPy 1-Pole IIR Filter (zero scipy dependency, no per-sample loop)
+# Fast Zero-BLAS 1-Pole IIR Filter (O(log N) parallel prefix scan in NumPy)
 # ---------------------------------------------------------------------------
 class FastOnePoleLP:
     """
-    Exact 1-pole causal low-pass filter accelerated via chunked Toeplitz
-    matrix multiplication (K=16). Mathematically identical to:
-        y[n] = (1 - alpha) * y[n-1] + alpha * x[n]
-    while avoiding per-sample Python loops in the audio callback.
+    Exact 1-pole causal low-pass filter using a pure elementwise O(log N)
+    associative prefix scan (10-11 NumPy slice ops per block).
+    Avoids BLAS/OpenBLAS/MKL matrix multiplications completely so worker
+    thread pools never spin up inside the real-time audio callback.
     """
-
-    CHUNK = 16
 
     def __init__(self, cutoff_hz: float, sample_rate: int, channels: int = 2):
         self.cutoff_hz = cutoff_hz
         self.sample_rate = max(sample_rate, 1)
         self.channels = channels
         self.state = np.zeros(channels, dtype=np.float32)
-        self._build_matrices()
+        self._update_coeff()
 
-    def _build_matrices(self) -> None:
-        alpha = float(1.0 - math.exp(-2.0 * math.pi * self.cutoff_hz / self.sample_rate))
-        r = 1.0 - alpha
-        k = self.CHUNK
-
-        idx = np.arange(k)
-        diff = idx[:, None] - idx[None, :]
-        mask = diff >= 0
-        mat = np.zeros((k, k), dtype=np.float32)
-        mat[mask] = (alpha * (r ** diff[mask])).astype(np.float32)
-
-        self._mat = mat
-        self._decay = (r ** (idx + 1)).astype(np.float32)
-        self._r_chunk = float(r ** k)
-        self._alpha = alpha
-        self._r = r
+    def _update_coeff(self) -> None:
+        self._alpha = np.float32(1.0 - math.exp(-2.0 * math.pi * self.cutoff_hz / self.sample_rate))
+        self._r = np.float32(1.0 - float(self._alpha))
 
     def reset(self, sample_rate: int, channels: int) -> None:
         self.sample_rate = max(sample_rate, 1)
         self.channels = channels
         self.state = np.zeros(channels, dtype=np.float32)
-        self._build_matrices()
+        self._update_coeff()
 
     def process(self, x: np.ndarray) -> np.ndarray:
         n_frames, channels = x.shape
         if channels != self.channels:
             self.reset(self.sample_rate, channels)
+        if n_frames == 0:
+            return x.copy()
 
-        k = self.CHUNK
-        n_chunks = n_frames // k
-        rem = n_frames % k
-
-        y = np.empty_like(x, dtype=np.float32)
-        state = self.state.copy()
-
-        if n_chunks > 0:
-            main = x[: n_chunks * k].reshape(n_chunks, k, channels)
-            zsr = np.einsum("ij,bjc->bic", self._mat, main, optimize=True)
-
-            end_states = np.empty((n_chunks, channels), dtype=np.float32)
-            r_k = self._r_chunk
-            for c in range(n_chunks):
-                end_states[c] = state
-                state = zsr[c, -1] + r_k * state
-
-            y[: n_chunks * k] = (
-                zsr + self._decay[None, :, None] * end_states[:, None, :]
-            ).reshape(n_chunks * k, channels)
-
-        if rem > 0:
-            alpha = self._alpha
-            r = self._r
-            start = n_chunks * k
-            for i in range(start, n_frames):
-                state = r * state + alpha * x[i]
-                y[i] = state
-
-        self.state = state
+        y = (x * self._alpha).astype(np.float32, copy=True)
+        y[0] += self._r * self.state
+        r_pow = self._r
+        step = 1
+        while step < n_frames:
+            y[step:] += r_pow * y[:-step]
+            r_pow = np.float32(r_pow * r_pow)
+            step <<= 1
+        self.state = y[-1].copy()
         return y
 
 
@@ -355,7 +417,7 @@ class FastOnePoleLP:
 class AmplitudeModulationEngine:
     """Real-time AM processor with smooth ramping, wet/dry mix, volume, and soft limiting."""
 
-    def __init__(self, sample_rate: int = 48000, block_size: int = 1024):
+    def __init__(self, sample_rate: int = 48000, block_size: int = 2048):
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.channels = 2
@@ -396,24 +458,31 @@ class AmplitudeModulationEngine:
         self.status_queue: queue.Queue[str] = queue.Queue(maxsize=32)
 
     def _generate_envelope(self, n_frames: int) -> np.ndarray:
-        """Return per-sample AM multiplier centered cleanly below 1.0."""
-        freqs = np.linspace(self._current_freq_hz, self.target_freq_hz, n_frames)
-        depths = np.linspace(self._current_depth, self.target_depth, n_frames)
-        self._current_freq_hz = self.target_freq_hz
-        self._current_depth = self.target_depth
+        """Return per-sample AM multiplier centered cleanly below 1.0 (pure float32)."""
+        if self._current_freq_hz == self.target_freq_hz:
+            step = np.float32(2.0 * math.pi * self.target_freq_hz / self.sample_rate)
+            phases = np.float32(self._phase) + step * np.arange(1, n_frames + 1, dtype=np.float32)
+        else:
+            freqs = np.linspace(self._current_freq_hz, self.target_freq_hz, n_frames, dtype=np.float32)
+            self._current_freq_hz = self.target_freq_hz
+            phase_inc = np.float32(2.0 * math.pi / self.sample_rate) * freqs
+            phases = np.float32(self._phase) + np.cumsum(phase_inc, dtype=np.float32)
 
-        phase_inc = 2.0 * math.pi * freqs / self.sample_rate
-        phases = self._phase + np.cumsum(phase_inc)
         self._phase = float(phases[-1] % (2.0 * math.pi))
 
+        lfo = np.float32(0.5) * (np.float32(1.0) + np.cos(phases))
         if self.waveform == "soft_pulse":
-            lfo = (0.5 * (1.0 + np.cos(phases))) ** 1.6
-        else:
-            lfo = 0.5 * (1.0 + np.cos(phases))
+            lfo = lfo ** np.float32(1.6)
 
-        env = 1.0 - depths * (1.0 - lfo)
+        if self._current_depth == self.target_depth:
+            env = np.float32(1.0) - np.float32(self.target_depth) * (np.float32(1.0) - lfo)
+        else:
+            depths = np.linspace(self._current_depth, self.target_depth, n_frames, dtype=np.float32)
+            self._current_depth = self.target_depth
+            env = np.float32(1.0) - depths * (np.float32(1.0) - lfo)
+
         self.current_mod_value = float(env[-1])
-        return env.astype(np.float32)[:, None]
+        return env[:, None]
 
     def _generate_brown_noise(self, n_frames: int, channels: int) -> np.ndarray:
         """Generate smooth stereo brown noise using the vectorized 1-pole LP."""
@@ -447,6 +516,16 @@ class AmplitudeModulationEngine:
         x = indata.astype(np.float32, copy=True)
 
         self.input_rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+
+        # Fast-path: skip all DSP math when input is silent and brown noise is off
+        if (
+            self.input_rms < 1e-5
+            and self.target_noise_level <= 1e-4
+            and self._current_noise_level <= 1e-4
+        ):
+            self.output_rms = 0.0
+            self.current_mod_value = 1.0
+            return np.zeros_like(x)
 
         total_target_gain = float(self.target_gain * self.system_volume)
         gains = np.linspace(self._current_gain, total_target_gain, n_frames, dtype=np.float32)[:, None]
@@ -532,7 +611,7 @@ class AmplitudeModulationEngine:
                     blocksize=self.block_size,
                     channels=self.channels,
                     dtype="float32",
-                    latency="low",
+                    latency="high",
                     callback=self._audio_callback,
                 )
                 self._stream.start()
@@ -742,12 +821,97 @@ def _enable_windows_dpi_awareness() -> None:
                 pass
 
 
+def _apply_windows_dark_titlebar(window: tk.Tk, bg_hex: str = "#10131a") -> None:
+    """Enable native Windows 10/11 dark title bar and blend caption color with app BG."""
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        dwmapi = ctypes.windll.dwmapi
+        use_dark = ctypes.c_int(1)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win11/20H1+, 19 on older Win10)
+        for attr in (20, 19):
+            dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(use_dark), ctypes.sizeof(use_dark)
+            )
+        # DWMWA_CAPTION_COLOR (35 on Windows 11) expects 0x00BBGGRR
+        h = bg_hex.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        colorref = ctypes.c_int((b << 16) | (g << 8) | r)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, 35, ctypes.byref(colorref), ctypes.sizeof(colorref)
+        )
+    except Exception:
+        pass
+
+
+def _create_wave_icon(size: int = 32) -> tk.PhotoImage:
+    """Generate a crisp inline FocusAM wave icon (zero external .ico dependency)."""
+    img = tk.PhotoImage(width=size, height=size)
+    bg = "#181d27"
+    border = "#2e394f"
+    wave = "#4f8cff"
+    glow = "#264680"
+    dot = "#39d98a"
+
+    # Fill rounded square background
+    radius = 6
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            dx = max(radius - x, 0, x - (size - 1 - radius))
+            dy = max(radius - y, 0, y - (size - 1 - radius))
+            dist2 = dx * dx + dy * dy
+            if dist2 > radius * radius:
+                row.append("#10131a")
+            elif dist2 >= (radius - 1) * (radius - 1) and (x < radius or x >= size - radius or y < radius or y >= size - radius):
+                row.append(border)
+            elif x in (0, size - 1) or y in (0, size - 1):
+                row.append(border)
+            else:
+                row.append(bg)
+        rows.append(row)
+
+    # Draw modulated wave across center
+    mid = size / 2.0
+    for x in range(4, size - 4):
+        t = (x - 4) / max(1, (size - 9))
+        env = math.sin(math.pi * t)
+        wy = mid - math.sin(t * 3.0 * 2.0 * math.pi) * (size * 0.27) * env
+        iy = int(round(wy))
+        for dy in (-2, -1, 0, 1, 2):
+            yy = iy + dy
+            if 2 <= yy < size - 2:
+                if abs(dy) <= 1:
+                    rows[yy][x] = wave
+                elif rows[yy][x] == bg:
+                    rows[yy][x] = glow
+
+    # Accent dot in top-right corner
+    for yy in range(6, 9):
+        for xx in range(size - 9, size - 6):
+            rows[yy][xx] = dot
+
+    for y, row in enumerate(rows):
+        img.put("{" + " ".join(row) + "}", to=(0, y))
+    return img
+
+
 class FocusAMGUI(tk.Tk):
     BG = "#10131a"
     CARD = "#181d27"
     FIELD = "#11151f"
     ACCENT = "#4f8cff"
     ACCENT_ACTIVE = "#3a73e0"
+    ACCENT_HOVER = "#639bff"
+    BTN_BG = "#222836"
+    BTN_HOVER = "#2d3548"
+    DANGER = "#c0392b"
+    DANGER_HOVER = "#d64536"
     TEXT = "#e8ecf4"
     MUTED = "#909ab0"
     GREEN = "#39d98a"
@@ -763,10 +927,20 @@ class FocusAMGUI(tk.Tk):
         self.win_audio = WindowsAudioController()
         self.inputs, self.outputs, self.api_name, self.api_default_out = list_audio_devices()
         self.advanced_mode: bool = False  # Start in clean Simple mode
+        self._wave_phase: float = 0.0
+        self._scrollbar_visible: bool = False
+
+        try:
+            self._app_icon = _create_wave_icon(32)
+            self.iconphoto(True, self._app_icon)
+        except Exception:
+            self._app_icon = None
 
         self._setup_styles()
         self._build_ui()
         self._apply_ui_mode(resize=True)
+        _apply_windows_dark_titlebar(self, self.BG)
+        self.after(25, lambda: _apply_windows_dark_titlebar(self, self.BG))
         self._update_meters()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -843,8 +1017,37 @@ class FocusAMGUI(tk.Tk):
         return outer, body
 
     def _on_mousewheel(self, event):
-        if self.canvas.yview() != (0.0, 1.0):
+        if self._scrollbar_visible and self.canvas.yview() != (0.0, 1.0):
             self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _bind_hover(self, btn: tk.Button, get_colors) -> None:
+        """Apply pointer cursor and smooth state-aware hover tint to a flat Button."""
+        btn.configure(cursor="hand2")
+
+        def _enter(_e=None):
+            _, hover_bg = get_colors()
+            btn.configure(bg=hover_bg)
+
+        def _leave(_e=None):
+            normal_bg, _ = get_colors()
+            btn.configure(bg=normal_bg)
+
+        btn.bind("<Enter>", _enter, add="+")
+        btn.bind("<Leave>", _leave, add="+")
+
+    def _update_scrollbar_visibility(self, _event=None) -> None:
+        """Show vertical scrollbar only when content actually overflows the viewport."""
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        req_h = self.scroll_inner.winfo_reqheight()
+        vis_h = self.canvas.winfo_height()
+        needs_scroll = vis_h > 10 and req_h > vis_h + 2
+        if needs_scroll and not self._scrollbar_visible:
+            self.scrollbar.pack(side="right", fill="y")
+            self._scrollbar_visible = True
+        elif not needs_scroll and self._scrollbar_visible:
+            self.scrollbar.pack_forget()
+            self.canvas.yview_moveto(0.0)
+            self._scrollbar_visible = False
 
     def _build_ui(self):
         # --- Pinned Top Header ---
@@ -875,6 +1078,11 @@ class FocusAMGUI(tk.Tk):
             command=lambda: self._set_advanced_mode(False),
         )
         self.simple_mode_btn.pack(side="left")
+        self._bind_hover(
+            self.simple_mode_btn,
+            lambda: (self.ACCENT, self.ACCENT_HOVER) if not self.advanced_mode else (self.CARD, self.BTN_HOVER),
+        )
+
         self.adv_mode_btn = tk.Button(
             pill,
             text="Advanced",
@@ -887,6 +1095,10 @@ class FocusAMGUI(tk.Tk):
             command=lambda: self._set_advanced_mode(True),
         )
         self.adv_mode_btn.pack(side="left")
+        self._bind_hover(
+            self.adv_mode_btn,
+            lambda: (self.ACCENT, self.ACCENT_HOVER) if self.advanced_mode else (self.CARD, self.BTN_HOVER),
+        )
         ToolTip(pill, "Switch between compact Simple view and full Advanced DSP controls.")
 
         self.status_badge = tk.Label(
@@ -903,7 +1115,21 @@ class FocusAMGUI(tk.Tk):
             anchor="w",
             justify="left",
         )
-        self.subtitle_lbl.pack(fill="x", padx=18, pady=(0, 6))
+        self.subtitle_lbl.pack(fill="x", padx=18, pady=(0, 8))
+
+        # Sleek animated AM waveform strip (visible in both Simple & Advanced modes)
+        wave_wrap = tk.Frame(
+            self.header_frame, bg="#0c1018", highlightbackground=self.BORDER, highlightthickness=1
+        )
+        wave_wrap.pack(fill="x", padx=18, pady=(0, 6))
+        self.wave_canvas = tk.Canvas(
+            wave_wrap, height=48, bg="#0c1018", highlightthickness=0, bd=0
+        )
+        self.wave_canvas.pack(fill="x", expand=True)
+        ToolTip(
+            self.wave_canvas,
+            "Live visualization of the amplitude modulation envelope (flattens when Bypass is ON).",
+        )
 
         # --- Pinned Bottom Action Footer ---
         self.footer_frame = tk.Frame(self, bg=self.BG)
@@ -926,11 +1152,15 @@ class FocusAMGUI(tk.Tk):
             command=self._toggle_stream,
         )
         self.start_btn.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        self._bind_hover(
+            self.start_btn,
+            lambda: (self.DANGER, self.DANGER_HOVER) if self.engine.running else (self.ACCENT, self.ACCENT_HOVER),
+        )
 
         self.bypass_btn = tk.Button(
             action_row,
             text="Bypass: OFF (A/B)",
-            bg="#222836",
+            bg=self.BTN_BG,
             fg=self.TEXT,
             relief="flat",
             font=("Segoe UI", 10, "bold"),
@@ -939,13 +1169,17 @@ class FocusAMGUI(tk.Tk):
             command=self._toggle_bypass,
         )
         self.bypass_btn.pack(side="right")
+        self._bind_hover(
+            self.bypass_btn,
+            lambda: (self.AMBER, "#f7be5e") if self.engine.bypass else (self.BTN_BG, self.BTN_HOVER),
+        )
         ToolTip(
             self.bypass_btn,
             "Quick A/B toggle: temporarily switches to 100% Dry (original audio) "
             "with a click-free crossfade, then restores your Wet/Dry Mix when turned off.",
         )
 
-        # --- Scrollable Middle Container ---
+        # --- Scrollable Middle Container (scrollbar auto-hides when not needed) ---
         mid_container = tk.Frame(self, bg=self.BG)
         mid_container.pack(fill="both", expand=True)
 
@@ -954,19 +1188,18 @@ class FocusAMGUI(tk.Tk):
             mid_container, orient="vertical", command=self.canvas.yview, style="Dark.Vertical.TScrollbar"
         )
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
-
-        self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
 
         self.scroll_inner = tk.Frame(self.canvas, bg=self.BG)
         self._canvas_win = self.canvas.create_window((0, 0), window=self.scroll_inner, anchor="nw")
 
-        self.scroll_inner.bind(
-            "<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        )
-        self.canvas.bind(
-            "<Configure>", lambda e: self.canvas.itemconfig(self._canvas_win, width=e.width)
-        )
+        self.scroll_inner.bind("<Configure>", self._update_scrollbar_visibility)
+
+        def _on_canvas_configure(e):
+            self.canvas.itemconfig(self._canvas_win, width=e.width)
+            self._update_scrollbar_visibility()
+
+        self.canvas.bind("<Configure>", _on_canvas_configure)
         self.bind_all("<MouseWheel>", self._on_mousewheel)
 
         # --- Card 1: Audio Routing ---
@@ -983,6 +1216,7 @@ class FocusAMGUI(tk.Tk):
                 command=self._refresh_devices,
             )
             rb.pack(side="right")
+            self._bind_hover(rb, lambda: (self.BTN_BG, self.BTN_HOVER))
             ToolTip(rb, "Rescan Windows audio devices (useful after plugging in headphones).")
 
         _, routing = self._card(self.scroll_inner, "Audio Routing", _add_refresh_btn)
@@ -1068,6 +1302,12 @@ class FocusAMGUI(tk.Tk):
             )
             b.pack(side="left", expand=True, fill="x", padx=3)
             self.mode_buttons[mode_name] = b
+            self._bind_hover(
+                b,
+                lambda m=mode_name: (self.ACCENT, self.ACCENT_HOVER)
+                if getattr(self, "_active_mode", None) == m
+                else (self.BTN_BG, self.BTN_HOVER),
+            )
             ToolTip(b, f"{mode_name} — sets modulation rate to {hz:.0f} Hz ({desc}).")
 
         self.mode_desc = tk.Label(
@@ -1110,6 +1350,12 @@ class FocusAMGUI(tk.Tk):
             )
             b.pack(side="left", expand=True, fill="x", padx=3)
             self.int_buttons[name] = b
+            self._bind_hover(
+                b,
+                lambda n=name: (self.ACCENT, self.ACCENT_HOVER)
+                if getattr(self, "_active_intensity", None) == n
+                else (self.BTN_BG, self.BTN_HOVER),
+            )
             ToolTip(b, f"Set modulation depth to {int(val*100)}%.")
 
         # Advanced Intensity / Mix / Volume / Noise / Shape controls (hidden in Simple mode)
@@ -1299,6 +1545,7 @@ class FocusAMGUI(tk.Tk):
         self.canvas.yview_moveto(0.0)
         if resize:
             self._fit_window_to_dpi()
+        self.after_idle(self._update_scrollbar_visibility)
 
     def _populate_device_combos(self):
         self.in_combo["values"] = [n for _, n in self.inputs]
@@ -1334,35 +1581,39 @@ class FocusAMGUI(tk.Tk):
         self._populate_device_combos()
 
     def _select_mode(self, mode_name: str):
+        self._active_mode = mode_name
         freq, desc = MODE_PRESETS[mode_name]
         self.freq_var.set(freq)
         self.engine.target_freq_hz = freq
         self.freq_label.config(text=f"{freq:.1f} Hz")
         self.mode_desc.config(text=desc)
         for name, btn in self.mode_buttons.items():
-            btn.config(bg=self.ACCENT if name == mode_name else "#222836")
+            btn.config(bg=self.ACCENT if name == mode_name else self.BTN_BG)
 
     def _select_intensity(self, level_name: str, depth: float):
+        self._active_intensity = level_name
         self.depth_var.set(depth)
         self.engine.target_depth = depth
         self.depth_label.config(text=f"{int(depth * 100)}%")
         for name, btn in self.int_buttons.items():
-            btn.config(bg=self.ACCENT if name == level_name else "#222836")
+            btn.config(bg=self.ACCENT if name == level_name else self.BTN_BG)
 
     def _on_freq_change(self, _val):
+        self._active_mode = None
         f = float(self.freq_var.get())
         self.engine.target_freq_hz = f
         self.freq_label.config(text=f"{f:.1f} Hz")
         for btn in self.mode_buttons.values():
-            btn.config(bg="#222836")
+            btn.config(bg=self.BTN_BG)
         self.mode_desc.config(text="Custom modulation rate")
 
     def _on_depth_change(self, _val):
+        self._active_intensity = None
         d = float(self.depth_var.get())
         self.engine.target_depth = d
         self.depth_label.config(text=f"{int(d * 100)}%")
         for btn in self.int_buttons.values():
-            btn.config(bg="#222836")
+            btn.config(bg=self.BTN_BG)
 
     def _on_mix_change(self, _val):
         m = float(self.mix_var.get())
@@ -1439,37 +1690,144 @@ class FocusAMGUI(tk.Tk):
             self._start_stream()
 
     def _update_meters(self):
-        if self.win_audio.available and self.sync_win_var.get():
-            gain, pct, muted, is_cable = self.win_audio.read_volume()
+        tick = getattr(self, "_ui_tick", 0) + 1
+        self._ui_tick = tick
+
+        # Poll cached Windows volume every ~100ms (still instant for volume keys, near-zero CPU)
+        if tick % 2 == 1 and self.win_audio.available and self.sync_win_var.get():
+            target_out_name = self.out_combo.get() if hasattr(self, "out_combo") else ""
+            gain, pct, muted, is_cable = self.win_audio.read_volume(target_out_name)
             self.engine.system_volume = gain
-            if is_cable:
-                if muted:
-                    self.win_vol_badge.config(text="Win: MUTED", fg=self.AMBER)
+            if self.advanced_mode:
+                if is_cable:
+                    if muted:
+                        self.win_vol_badge.config(text="Win: MUTED", fg=self.AMBER)
+                    else:
+                        self.win_vol_badge.config(text=f"Win: {pct}%", fg=self.GREEN)
                 else:
-                    self.win_vol_badge.config(text=f"Win: {pct}%", fg=self.GREEN)
-            else:
-                self.win_vol_badge.config(text="Win: Direct", fg=self.MUTED)
+                    self.win_vol_badge.config(text="Win: Direct", fg=self.MUTED)
+
+        minimized = False
+        try:
+            minimized = (self.state() == "iconic")
+        except Exception:
+            pass
 
         if self.engine.running:
-            level = min(100.0, self.engine.output_rms * 280.0)
-            self.in_meter["value"] = level
-            self.pulse_meter["value"] = self.engine.current_mod_value * 100.0
-
             while not self.engine.status_queue.empty():
                 try:
                     self.engine.status_queue.get_nowait()
                 except queue.Empty:
                     break
 
-            if self.engine.xrun_count > 0:
-                self.meter_note.config(
-                    text=f"Top: Output Level · Bottom: Pulse · Audio glitches: {self.engine.xrun_count}",
-                    fg=self.AMBER,
-                )
-        else:
+            if not minimized and self.advanced_mode:
+                level = min(100.0, self.engine.output_rms * 280.0)
+                self.in_meter["value"] = level
+                self.pulse_meter["value"] = self.engine.current_mod_value * 100.0
+                if self.engine.xrun_count > 0:
+                    self.meter_note.config(
+                        text=f"Top: Output Level · Bottom: Pulse · Audio glitches: {self.engine.xrun_count}",
+                        fg=self.AMBER,
+                    )
+        elif not minimized and self.advanced_mode:
             self.in_meter["value"] = 0
             self.pulse_meter["value"] = 0
-        self.after(35, self._update_meters)
+
+        if not minimized:
+            self._draw_waveform()
+            self.after(55, self._update_meters)
+        else:
+            # While minimized, skip all canvas drawing and poll volume lightly
+            self.after(120, self._update_meters)
+
+    def _ensure_wave_items(self) -> None:
+        if getattr(self, "_wave_items_ready", False):
+            return
+        c = self.wave_canvas
+        self._wave_mid_id = c.create_line(0, 0, 0, 0, fill="#192030", width=1)
+        self._wave_glow_id = c.create_line(0, 0, 0, 0, fill="#1c386e", width=5, smooth=True)
+        self._wave_line_id = c.create_line(0, 0, 0, 0, fill=self.ACCENT, width=2, smooth=True)
+        self._wave_left_id = c.create_text(14, 11, text="", anchor="w", fill="#5f6b84", font=("Segoe UI", 7, "bold"))
+        self._wave_right_id = c.create_text(0, 11, text="", anchor="e", fill="#5f6b84", font=("Segoe UI", 7))
+        self._wave_items_ready = True
+
+    def _draw_waveform(self) -> None:
+        """In-place animated AM envelope visualizer (zero delete/recreate churn)."""
+        c = self.wave_canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 40 or h < 20:
+            return
+
+        self._ensure_wave_items()
+        mid = h / 2.0
+        pad_x = 10
+        span_x = w - 2 * pad_x
+        running = self.engine.running
+
+        if not running:
+            if getattr(self, "_idle_drawn_w", None) == w:
+                return
+            self._idle_drawn_w = w
+            c.coords(self._wave_mid_id, 10, mid, w - 10, mid)
+            c.coords(self._wave_glow_id, pad_x, mid, w - pad_x, mid)
+            c.coords(self._wave_line_id, pad_x, mid, w - pad_x, mid)
+            c.itemconfig(self._wave_glow_id, fill="#0c1018")
+            c.itemconfig(self._wave_line_id, fill="#2b3448")
+            c.itemconfig(self._wave_left_id, text="IDLE", fill="#5f6b84")
+            c.coords(self._wave_right_id, w - 14, 11)
+            c.itemconfig(self._wave_right_id, text="Click Start Processing")
+            return
+
+        if getattr(self, "_idle_drawn_w", None) is not None or getattr(self, "_last_w", None) != w:
+            self._idle_drawn_w = None
+            self._last_w = w
+            c.coords(self._wave_mid_id, 10, mid, w - 10, mid)
+            c.itemconfig(self._wave_right_id, text="")
+
+        bypass = self.engine.bypass
+        freq = self.engine.target_freq_hz
+        eff_depth = 0.0 if bypass else (self.engine.target_depth * self.engine.target_wet_mix)
+
+        speed = 0.08 + min(freq, 30.0) * 0.018
+        self._wave_phase = (self._wave_phase + speed) % (2.0 * math.pi * 100.0)
+
+        n_pts = 48
+        rms_boost = min(1.0, self.engine.output_rms * 3.8)
+        base_amp = (h * 0.34) * (0.45 + 0.55 * rms_boost)
+        mod_cycles = 1.5 + (min(freq, 32.0) / 32.0) * 5.5
+        carrier_cycles = 12.0
+
+        pts: list[float] = []
+        for i in range(n_pts):
+            t = i / (n_pts - 1)
+            x = pad_x + t * span_x
+            edge_taper = math.sin(math.pi * t) ** 0.45
+            if bypass or eff_depth <= 0.005:
+                y = mid + math.sin(t * carrier_cycles * math.pi + self._wave_phase) * (base_amp * 0.55) * edge_taper
+            else:
+                lfo = 0.5 * (1.0 + math.cos(t * mod_cycles * 2.0 * math.pi - self._wave_phase))
+                if self.engine.waveform == "soft_pulse":
+                    lfo = lfo ** 1.6
+                env = 1.0 - eff_depth * (1.0 - lfo)
+                carrier = math.sin(t * carrier_cycles * 2.0 * math.pi + self._wave_phase * 1.6)
+                y = mid + carrier * base_amp * env * edge_taper
+            pts.extend((x, y))
+
+        if bypass:
+            glow_col, line_col = "#4a3818", self.AMBER
+            left_txt = "BYPASS · DRY SIGNAL"
+            left_col = self.AMBER
+        else:
+            glow_col, line_col = "#1c386e", self.ACCENT
+            left_txt = f"AM ACTIVE · {freq:.0f} Hz · {int(round(eff_depth * 100))}%"
+            left_col = self.GREEN
+
+        c.coords(self._wave_glow_id, *pts)
+        c.coords(self._wave_line_id, *pts)
+        c.itemconfig(self._wave_glow_id, fill=glow_col)
+        c.itemconfig(self._wave_line_id, fill=line_col)
+        c.itemconfig(self._wave_left_id, text=left_txt, fill=left_col)
 
     def _on_close(self):
         self._stop_stream()
