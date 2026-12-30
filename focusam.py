@@ -958,6 +958,373 @@ def _create_wave_icon(size: int = 32) -> tk.PhotoImage:
     return img
 
 
+
+class _WindowsTaskbarBypassButton:
+    """Windows 10/11 Taskbar Thumbnail Toolbar button for toggling Bypass without opening the window."""
+
+    BYPASS_BTN_ID = 1001
+    THB_ICON = 0x0002
+    THB_TOOLTIP = 0x0004
+    THB_FLAGS = 0x0008
+    THBF_ENABLED = 0x0000
+    THBN_CLICKED = 0x1800
+    WM_COMMAND = 0x0111
+    SUBCLASS_ID = 42101
+
+    def __init__(self, window: tk.Tk, on_toggle_bypass):
+        self.window = window
+        self.on_toggle_bypass = on_toggle_bypass
+        self._hwnd = None
+        self._taskbar_ptr = None
+        self._vtable = None
+        self._subclass_proc = None
+        self._subclassed = False
+        self._buttons_added = False
+        self._msg_taskbar_created = 0
+        self._icon_active = None
+        self._icon_bypass = None
+        self._bypass_state = False
+        self._comctl32 = None
+        self._user32 = None
+        self._gdi32 = None
+        self._THUMBBUTTON = None
+
+    @staticmethod
+    def _build_icon_pixels(size: int, bypassed: bool) -> bytes:
+        """Build a minimalist 32-bit BGRA icon with no background box for crisp 16px readability.
+
+        Active: 3 bold green soundwave bars (short-tall-short).
+        Bypassed: 2 bold amber pause bars.
+        """
+        buf = bytearray(size * size * 4)
+
+        def fill_pill(x0: float, y0: float, x1: float, y1: float, color: tuple[int, int, int]):
+            r, g, b = color
+            cx = (x0 + x1) * 0.5
+            rad = (x1 - x0) * 0.5
+            top_cy = y0 + rad
+            bot_cy = y1 - rad
+            for y in range(max(0, int(y0) - 1), min(size, int(y1) + 2)):
+                for x in range(max(0, int(x0) - 1), min(size, int(x1) + 2)):
+                    px = x + 0.5
+                    py = y + 0.5
+                    if py < top_cy:
+                        dist = math.hypot(px - cx, py - top_cy)
+                    elif py > bot_cy:
+                        dist = math.hypot(px - cx, py - bot_cy)
+                    else:
+                        dist = abs(px - cx)
+                    cov = max(0.0, min(1.0, rad + 0.5 - dist))
+                    if cov > 0.0:
+                        a = int(round(cov * 255))
+                        idx = (y * size + x) * 4
+                        if a > buf[idx + 3]:
+                            # Premultiplied BGRA for clean Windows DWM alpha blending
+                            buf[idx] = int(round(b * cov))
+                            buf[idx + 1] = int(round(g * cov))
+                            buf[idx + 2] = int(round(r * cov))
+                            buf[idx + 3] = a
+
+        s = size / 32.0
+        if bypassed:
+            amber = (245, 176, 65)
+            # Two crisp pause bars
+            fill_pill(6 * s, 5 * s, 13 * s, 27 * s, amber)
+            fill_pill(19 * s, 5 * s, 26 * s, 27 * s, amber)
+        else:
+            green = (57, 217, 138)
+            # Three crisp audio pulse bars (short - tall - short)
+            fill_pill(4 * s, 10 * s, 10 * s, 22 * s, green)
+            fill_pill(13 * s, 4 * s, 19 * s, 28 * s, green)
+            fill_pill(22 * s, 10 * s, 28 * s, 22 * s, green)
+
+        return bytes(buf)
+
+    def _create_hicon(self, bypassed: bool, size: int = 32):
+        """Create a Win32 HICON from an in-memory 32-bit BGRA pixel buffer."""
+        from ctypes import wintypes
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class ICONINFO(ctypes.Structure):
+            _fields_ = [
+                ("fIcon", wintypes.BOOL),
+                ("xHotspot", wintypes.DWORD),
+                ("yHotspot", wintypes.DWORD),
+                ("hbmMask", wintypes.HBITMAP),
+                ("hbmColor", wintypes.HBITMAP),
+            ]
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = size
+        bmi.biHeight = -size  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0  # BI_RGB
+
+        bits_ptr = ctypes.c_void_p()
+        hcolor = self._gdi32.CreateDIBSection(
+            None, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0
+        )
+        if not hcolor or not bits_ptr.value:
+            return None
+
+        pixels = self._build_icon_pixels(size, bypassed)
+        ctypes.memmove(bits_ptr.value, pixels, len(pixels))
+        hmask = self._gdi32.CreateBitmap(size, size, 1, 1, None)
+
+        info = ICONINFO()
+        info.fIcon = True
+        info.xHotspot = 0
+        info.yHotspot = 0
+        info.hbmMask = hmask
+        info.hbmColor = hcolor
+
+        hicon = self._user32.CreateIconIndirect(ctypes.byref(info))
+        self._gdi32.DeleteObject(hcolor)
+        if hmask:
+            self._gdi32.DeleteObject(hmask)
+        return hicon or None
+
+    def setup(self, initial_bypass: bool = False) -> None:
+        if sys.platform != "win32":
+            return
+        self._bypass_state = bool(initial_bypass)
+        try:
+            from ctypes import wintypes
+
+            self._user32 = ctypes.windll.user32
+            self._gdi32 = ctypes.windll.gdi32
+            self._comctl32 = ctypes.windll.comctl32
+            ole32 = ctypes.windll.ole32
+
+            # Explicit argtypes/restype to prevent 64-bit pointer truncation
+            self._user32.GetParent.argtypes = [wintypes.HWND]
+            self._user32.GetParent.restype = wintypes.HWND
+            self._user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            self._user32.RegisterWindowMessageW.restype = wintypes.UINT
+            self._user32.CreateIconIndirect.argtypes = [ctypes.c_void_p]
+            self._user32.CreateIconIndirect.restype = wintypes.HICON
+            self._user32.DestroyIcon.argtypes = [wintypes.HICON]
+            self._user32.DestroyIcon.restype = wintypes.BOOL
+
+            self._gdi32.CreateDIBSection.argtypes = [
+                wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+            ]
+            self._gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+            self._gdi32.CreateBitmap.argtypes = [
+                ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+            ]
+            self._gdi32.CreateBitmap.restype = wintypes.HBITMAP
+            self._gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+            self._gdi32.DeleteObject.restype = wintypes.BOOL
+
+            SUBCLASSPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t,
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                ctypes.c_ssize_t,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+            )
+            self._comctl32.SetWindowSubclass.argtypes = [
+                wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t, ctypes.c_size_t,
+            ]
+            self._comctl32.SetWindowSubclass.restype = wintypes.BOOL
+            self._comctl32.RemoveWindowSubclass.argtypes = [
+                wintypes.HWND, SUBCLASSPROC, ctypes.c_size_t,
+            ]
+            self._comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
+            self._comctl32.DefSubclassProc.argtypes = [
+                wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t,
+            ]
+            self._comctl32.DefSubclassProc.restype = ctypes.c_ssize_t
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            class THUMBBUTTON(ctypes.Structure):
+                _pack_ = 8
+                _fields_ = [
+                    ("dwMask", wintypes.UINT),
+                    ("iId", wintypes.UINT),
+                    ("iBitmap", wintypes.UINT),
+                    ("hIcon", wintypes.HICON),
+                    ("szTip", wintypes.WCHAR * 260),
+                    ("dwFlags", wintypes.UINT),
+                ]
+
+            self._THUMBBUTTON = THUMBBUTTON
+
+            self.window.update_idletasks()
+            hwnd = self._user32.GetParent(self.window.winfo_id())
+            if not hwnd:
+                hwnd = self.window.winfo_id()
+            self._hwnd = hwnd
+
+            # Initialize COM (STA) and instantiate ITaskbarList3
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            ole32.CoInitializeEx(None, 0x2)
+
+            clsid_taskbar = GUID(
+                0x56FDF344, 0xFD6D, 0x11D0,
+                (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90),
+            )
+            iid_taskbar3 = GUID(
+                0xEA1AFB91, 0x9E28, 0x4B86,
+                (ctypes.c_ubyte * 8)(0x90, 0xE9, 0x9E, 0x9F, 0x8A, 0x5E, 0xEF, 0xAF),
+            )
+            ole32.CoCreateInstance.argtypes = [
+                ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
+                ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CoCreateInstance.restype = ctypes.c_long
+
+            ptr = ctypes.c_void_p()
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid_taskbar), None, 0x1,
+                ctypes.byref(iid_taskbar3), ctypes.byref(ptr),
+            )
+            if hr != 0 or not ptr.value:
+                return
+
+            self._taskbar_ptr = ptr
+            self._vtable = ctypes.cast(
+                ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+            ).contents
+
+            # ITaskbarList::HrInit (vtable index 3)
+            hr_init = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(self._vtable[3])
+            if hr_init(self._taskbar_ptr) != 0:
+                return
+
+            self._icon_active = self._create_hicon(bypassed=False, size=32)
+            self._icon_bypass = self._create_hicon(bypassed=True, size=32)
+            self._msg_taskbar_created = self._user32.RegisterWindowMessageW("TaskbarButtonCreated")
+
+            def _wnd_proc(h, msg, wp, lp, _uid, _ref):
+                if msg == self.WM_COMMAND:
+                    hiword = (wp >> 16) & 0xFFFF
+                    loword = wp & 0xFFFF
+                    if hiword == self.THBN_CLICKED and loword == self.BYPASS_BTN_ID:
+                        try:
+                            self.window.after(0, self.on_toggle_bypass)
+                        except Exception:
+                            pass
+                        return 0
+                elif self._msg_taskbar_created and msg == self._msg_taskbar_created:
+                    self._buttons_added = False
+                    try:
+                        self.window.after(50, self._add_or_update_button)
+                    except Exception:
+                        pass
+                return self._comctl32.DefSubclassProc(h, msg, wp, lp)
+
+            self._subclass_proc = SUBCLASSPROC(_wnd_proc)
+            if self._comctl32.SetWindowSubclass(self._hwnd, self._subclass_proc, self.SUBCLASS_ID, 0):
+                self._subclassed = True
+
+            self._add_or_update_button()
+        except Exception:
+            pass
+
+    def _make_button(self, bypassed: bool):
+        btn = self._THUMBBUTTON()
+        btn.dwMask = self.THB_ICON | self.THB_TOOLTIP | self.THB_FLAGS
+        btn.iId = self.BYPASS_BTN_ID
+        btn.iBitmap = 0
+        btn.hIcon = self._icon_bypass if bypassed else self._icon_active
+        btn.szTip = (
+            "FocusAM: Bypassed (Click to Resume AM)"
+            if bypassed
+            else "FocusAM: Active (Click to Bypass)"
+        )
+        btn.dwFlags = self.THBF_ENABLED
+        return btn
+
+    def _add_or_update_button(self) -> None:
+        if not self._taskbar_ptr or not self._hwnd or not self._THUMBBUTTON:
+            return
+        try:
+            from ctypes import wintypes
+
+            btn = self._make_button(self._bypass_state)
+            fn_type = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                wintypes.HWND,
+                wintypes.UINT,
+                ctypes.POINTER(self._THUMBBUTTON),
+            )
+            if not self._buttons_added:
+                # ITaskbarList3::ThumbBarAddButtons (vtable index 15)
+                hr = fn_type(self._vtable[15])(
+                    self._taskbar_ptr, self._hwnd, 1, ctypes.byref(btn)
+                )
+                if hr == 0:
+                    self._buttons_added = True
+            else:
+                # ITaskbarList3::ThumbBarUpdateButtons (vtable index 16)
+                fn_type(self._vtable[16])(
+                    self._taskbar_ptr, self._hwnd, 1, ctypes.byref(btn)
+                )
+        except Exception:
+            pass
+
+    def update(self, bypassed: bool) -> None:
+        self._bypass_state = bool(bypassed)
+        self._add_or_update_button()
+
+    def cleanup(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            if self._subclassed and self._comctl32 and self._hwnd and self._subclass_proc:
+                self._comctl32.RemoveWindowSubclass(
+                    self._hwnd, self._subclass_proc, self.SUBCLASS_ID
+                )
+                self._subclassed = False
+        except Exception:
+            pass
+        try:
+            if self._taskbar_ptr and self._vtable:
+                release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(self._vtable[2])
+                release_fn(self._taskbar_ptr)
+                self._taskbar_ptr = None
+        except Exception:
+            pass
+        for attr in ("_icon_active", "_icon_bypass"):
+            hicon = getattr(self, attr, None)
+            if hicon and self._user32:
+                try:
+                    self._user32.DestroyIcon(hicon)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+
 class FocusAMGUI(tk.Tk):
     BG = "#10131a"
     CARD = "#181d27"
@@ -998,6 +1365,8 @@ class FocusAMGUI(tk.Tk):
         self._apply_ui_mode(resize=True)
         _apply_windows_dark_titlebar(self, self.BG)
         self.after(25, lambda: _apply_windows_dark_titlebar(self, self.BG))
+        self._taskbar_bypass = _WindowsTaskbarBypassButton(self, self._toggle_bypass)
+        self.after(150, lambda: self._taskbar_bypass.setup(self.engine.bypass))
         self._update_meters()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1712,6 +2081,8 @@ class FocusAMGUI(tk.Tk):
             self.bypass_btn.config(text="Bypass: ON (Dry)", bg=self.AMBER, fg="#10131a")
         else:
             self.bypass_btn.config(text="Bypass: OFF (A/B)", bg="#222836", fg=self.TEXT)
+        if hasattr(self, "_taskbar_bypass"):
+            self._taskbar_bypass.update(self.engine.bypass)
 
     def _start_stream(self):
         if not self.inputs or not self.outputs:
@@ -1893,6 +2264,8 @@ class FocusAMGUI(tk.Tk):
         c.itemconfig(self._wave_left_id, text=left_txt, fill=left_col)
 
     def _on_close(self):
+        if hasattr(self, "_taskbar_bypass"):
+            self._taskbar_bypass.cleanup()
         self._stop_stream()
         self.destroy()
 
